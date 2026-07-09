@@ -1,0 +1,1320 @@
+#!/usr/bin/env python3
+"""kbd-input-fx — keyboard/mouse-driven backlight effects for Linux.
+
+Pulse, flash, rainbow, and more whenever you type or move the mouse.
+Works on mono keyboard backlights (ASUS, ThinkPad, Dell, …) and RGB
+keyboards that expose the Linux multicolor LED class
+(/sys/class/leds/*/multi_intensity).
+
+No extra packages — pure Python 3 + /dev/input + sysfs.
+
+  sudo ./kbd-input-fx --list
+  sudo ./kbd-input-fx                     # flash on key+mouse (default)
+  sudo ./kbd-input-fx -e pulse            # key flash + mouse speed-scaled pulse
+  sudo ./kbd-input-fx -e rainbow          # RGB hue cycle on activity
+  sudo ./kbd-input-fx -e strobe --keys-only
+  sudo ./kbd-input-fx -e spark -e pulse   # invalid: one effect at a time
+  sudo ./kbd-input-fx --effect breathe --mouse-only --color 0,128,255
+
+Stop:
+  sudo kill $(cat /run/kbd-input-fx.pid)
+  # or Ctrl+C
+
+Status:
+  cat /tmp/kbd-input-fx/status
+"""
+
+from __future__ import annotations
+
+import argparse
+import colorsys
+import math
+import os
+import random
+import re
+import select
+import signal
+import struct
+import sys
+import time
+from pathlib import Path
+from typing import Callable, Iterable, Optional
+
+# ---------------------------------------------------------------------------
+# Paths / constants
+# ---------------------------------------------------------------------------
+
+LEDS_ROOT = Path("/sys/class/leds")
+INPUT_ROOT = Path("/dev/input")
+PROC_DEVICES = Path("/proc/bus/input/devices")
+
+PID_FILE_DEFAULT = Path("/run/kbd-input-fx.pid")
+STATE_DIR = Path("/tmp/kbd-input-fx")
+STATUS_FILE = STATE_DIR / "status"
+
+# Linux input event binary layout (see linux/input.h)
+EV_SYN = 0x00
+EV_KEY = 0x01
+EV_REL = 0x02
+EV_ABS = 0x03
+EV_MSC = 0x04
+
+# KEY_* / BTN_* ranges we care about
+BTN_MOUSE_MIN = 0x110  # BTN_LEFT
+BTN_MOUSE_MAX = 0x11F
+BTN_TOUCH = 0x14A
+BTN_TOOL_FINGER = 0x145
+KEY_MIN_INTERESTING = 1
+KEY_MAX_INTERESTING = 0x2FF
+
+# struct input_event: long timeval (2x long) + type + code + value
+# On 64-bit Linux: 16 + 2 + 2 + 4 = 24; on 32-bit: 8 + 2 + 2 + 4 = 16
+# Use platform-native "llHHi" vs "IIHHi" detection.
+def _input_event_fmt() -> str:
+    # Prefer timeval as two native longs (most common on Linux userspace)
+    for fmt in ("llHHi", "IIHHi"):
+        if struct.calcsize(fmt) in (16, 24):
+            # sanity: type/code half-words, value int
+            return fmt
+    return "llHHi"
+
+
+EVENT_FMT = _input_event_fmt()
+EVENT_SIZE = struct.calcsize(EVENT_FMT)
+
+LED_NAME_PREFERENCES = [
+    re.compile(r"kbd_backlight$", re.I),
+    re.compile(r"keyboard_backlight$", re.I),
+    re.compile(r"::kbd_backlight", re.I),
+    re.compile(r"rgb:kbd", re.I),
+    re.compile(r"white:kbd", re.I),
+    re.compile(r"::kbd", re.I),
+    re.compile(r"kbd.*backlight", re.I),
+    re.compile(r"backlight.*kbd", re.I),
+    re.compile(r"asus.*kbd", re.I),
+    re.compile(r"tpacpi.*kbd", re.I),
+    re.compile(r"dell.*kbd", re.I),
+    re.compile(r"chromeos.*kbd", re.I),
+    re.compile(r"phy.*kbd", re.I),
+    re.compile(r":rgb:", re.I),
+    re.compile(r"multicolor", re.I),
+]
+
+LED_NAME_SKIP = re.compile(
+    r"(capslock|numlock|scrolllock|micmute|mute|power|rfkill|"
+    r"scrolllock|mm[0-9]|input[0-9]+::|tpacpi::thinklight)",
+    re.I,
+)
+
+EFFECTS = (
+    "flash",
+    "pulse",
+    "breathe",
+    "strobe",
+    "spark",
+    "ramp",
+    "hold",
+    "heartbeat",
+    "rainbow",
+    "police",
+    "fire",
+    "ripple",
+    "random",
+)
+
+
+# ---------------------------------------------------------------------------
+# Small utils
+# ---------------------------------------------------------------------------
+
+def read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace").strip()
+
+
+def read_int(path: Path) -> int:
+    return int(read_text(path))
+
+
+def write_text(path: Path, value: str) -> None:
+    path.write_text(value, encoding="utf-8")
+
+
+def clamp(x: float, lo: float, hi: float) -> float:
+    return lo if x < lo else hi if x > hi else x
+
+
+def clampi(x: float, lo: int, hi: int) -> int:
+    return int(round(clamp(x, lo, hi)))
+
+
+def write_status(text: str) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        STATUS_FILE.write_text(text if text.endswith("\n") else text + "\n")
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# LED abstraction (mono + multicolor RGB)
+# ---------------------------------------------------------------------------
+
+class Led:
+    """Keyboard (or any) LED with optional multicolor RGB support."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.name = path.name
+        self.brightness_path = path / "brightness"
+        self.max_path = path / "max_brightness"
+        self.trigger_path = path / "trigger"
+        self.multi_intensity_path = path / "multi_intensity"
+        self.multi_index_path = path / "multi_index"
+        if not self.brightness_path.exists() or not self.max_path.exists():
+            raise ValueError(f"not a LED directory: {path}")
+        self.max_brightness = read_int(self.max_path)
+        if self.max_brightness < 1:
+            raise ValueError(f"max_brightness < 1: {path}")
+
+        self.is_rgb = self.multi_intensity_path.exists()
+        self.color_names: list[str] = []
+        self.n_colors = 0
+        self._rgb_index: Optional[tuple[int, int, int]] = None  # indices of R,G,B
+        if self.is_rgb:
+            try:
+                if self.multi_index_path.exists():
+                    self.color_names = read_text(self.multi_index_path).split()
+                else:
+                    # kernel sometimes only has multi_intensity; assume rgb
+                    self.color_names = ["red", "green", "blue"]
+                self.n_colors = max(len(self.color_names), 1)
+                self._rgb_index = self._find_rgb_indices(self.color_names)
+            except OSError:
+                self.is_rgb = False
+
+        self._prev_brightness: Optional[int] = None
+        self._prev_trigger: Optional[str] = None
+        self._prev_multi: Optional[str] = None
+        self._cur_level = -1
+        self._cur_rgb: Optional[tuple[int, ...]] = None
+
+    @staticmethod
+    def _find_rgb_indices(names: list[str]) -> Optional[tuple[int, int, int]]:
+        low = [n.lower() for n in names]
+        def idx(*cands: str) -> Optional[int]:
+            for c in cands:
+                if c in low:
+                    return low.index(c)
+            return None
+        r = idx("red", "r")
+        g = idx("green", "g")
+        b = idx("blue", "b")
+        if r is not None and g is not None and b is not None:
+            return (r, g, b)
+        if len(names) >= 3:
+            return (0, 1, 2)
+        return None
+
+    def score(self) -> int:
+        if LED_NAME_SKIP.search(self.name):
+            return -50
+        for i, pat in enumerate(LED_NAME_PREFERENCES):
+            if pat.search(self.name):
+                base = 100 - i
+                return base + (20 if self.is_rgb else 0)
+        if self.is_rgb:
+            return 15
+        return 0
+
+    def current_trigger(self) -> Optional[str]:
+        if not self.trigger_path.exists():
+            return None
+        try:
+            raw = read_text(self.trigger_path)
+        except OSError:
+            return None
+        for part in raw.split():
+            if part.startswith("[") and part.endswith("]"):
+                return part[1:-1]
+        return "none"
+
+    def grab(self) -> None:
+        """Save state and take control (trigger=none)."""
+        try:
+            self._prev_brightness = read_int(self.brightness_path)
+        except OSError:
+            self._prev_brightness = 0
+        self._prev_trigger = self.current_trigger()
+        if self.is_rgb:
+            try:
+                self._prev_multi = read_text(self.multi_intensity_path)
+            except OSError:
+                self._prev_multi = None
+        if self.trigger_path.exists():
+            try:
+                write_text(self.trigger_path, "none")
+            except OSError as e:
+                print(f"warning: cannot set trigger none on {self.name}: {e}",
+                      file=sys.stderr)
+        self.set_level(0)
+
+    def restore(self, restore_brightness: Optional[int] = 0) -> None:
+        try:
+            if self._prev_trigger and self.trigger_path.exists():
+                # only restore to "none" portably — named triggers vary
+                write_text(self.trigger_path, "none")
+            if self.is_rgb and self._prev_multi is not None:
+                write_text(self.multi_intensity_path, self._prev_multi + "\n")
+            target = (
+                restore_brightness
+                if restore_brightness is not None
+                else (self._prev_brightness or 0)
+            )
+            write_text(self.brightness_path, f"{int(target)}\n")
+        except OSError:
+            pass
+
+    def set_level(self, level: int) -> None:
+        level = clampi(level, 0, self.max_brightness)
+        if level == self._cur_level:
+            return
+        try:
+            write_text(self.brightness_path, f"{level}\n")
+            self._cur_level = level
+        except OSError:
+            pass
+
+    def set_rgb(self, r: int, g: int, b: int, level: Optional[int] = None) -> None:
+        """Set color. r,g,b in 0..255. level scales overall brightness if given."""
+        r = clampi(r, 0, 255)
+        g = clampi(g, 0, 255)
+        b = clampi(b, 0, 255)
+        if level is None:
+            level = self.max_brightness if max(r, g, b) > 0 else 0
+        else:
+            level = clampi(level, 0, self.max_brightness)
+
+        if not self.is_rgb or self._rgb_index is None:
+            # mono fallback: luminance
+            lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+            self.set_level(int(round(lum * level)))
+            return
+
+        # scale channel intensities to 0..max_brightness (common kernel API)
+        mx = self.max_brightness
+        vals = [0] * max(self.n_colors, 3)
+        ri, gi, bi = self._rgb_index
+        # multi_intensity units are usually 0..max_brightness per channel
+        scale = mx / 255.0
+        vals[ri] = clampi(r * scale, 0, mx)
+        vals[gi] = clampi(g * scale, 0, mx)
+        vals[bi] = clampi(b * scale, 0, mx)
+        tup = tuple(vals)
+        try:
+            if tup != self._cur_rgb:
+                write_text(self.multi_intensity_path, " ".join(str(v) for v in vals) + "\n")
+                self._cur_rgb = tup
+            # brightness as master dimmer
+            self.set_level(level if max(r, g, b) > 0 else 0)
+        except OSError:
+            # fall back to mono
+            lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+            self.set_level(int(round(lum * (level or mx))))
+
+    def set_hsv(self, h: float, s: float, v: float, level: Optional[int] = None) -> None:
+        r, g, b = colorsys.hsv_to_rgb(h % 1.0, clamp(s, 0, 1), clamp(v, 0, 1))
+        self.set_rgb(int(r * 255), int(g * 255), int(b * 255), level=level)
+
+
+def discover_leds() -> list[Led]:
+    if not LEDS_ROOT.is_dir():
+        return []
+    out: list[Led] = []
+    for p in sorted(LEDS_ROOT.iterdir(), key=lambda x: x.name):
+        try:
+            out.append(Led(p))
+        except (ValueError, OSError):
+            continue
+    out.sort(key=lambda led: (-led.score(), led.name))
+    return out
+
+
+def resolve_led(name: Optional[str], path: Optional[str]) -> Led:
+    if path:
+        return Led(Path(path))
+    if name:
+        return Led(LEDS_ROOT / name)
+    leds = discover_leds()
+    good = [l for l in leds if l.score() > 0]
+    if good:
+        return good[0]
+    if leds:
+        names = ", ".join(l.name for l in leds[:12])
+        raise SystemExit(
+            "No obvious keyboard backlight found.\n"
+            f"Other LEDs: {names}\n"
+            "Pick one with --led NAME or --led-path PATH (see --list)."
+        )
+    raise SystemExit(f"No LEDs under {LEDS_ROOT}.")
+
+
+# ---------------------------------------------------------------------------
+# Input devices
+# ---------------------------------------------------------------------------
+
+class InputDevice:
+    def __init__(self, event_path: Path, name: str, handlers: str, ev_bits: str):
+        self.path = event_path
+        self.name = name
+        self.handlers = handlers
+        self.ev_bits = ev_bits
+        self.fd: Optional[int] = None
+        self.is_keyboard = False
+        self.is_pointer = False  # mouse / touchpad / stick
+        self._classify()
+
+    def _classify(self) -> None:
+        h = self.handlers
+        n = self.name.lower()
+        # EV bitfield is hex words; EV_KEY=0x01, EV_REL=0x02, EV_ABS=0x03
+        # We mostly trust handlers + name — more portable than parsing bitfields.
+        has_kbd_handler = "kbd" in h.split()
+        has_mouse_handler = any(x.startswith("mouse") for x in h.split())
+        looks_keyboard = (
+            has_kbd_handler
+            and "keyboard" in n
+            and "hotkey" not in n
+            and "button" not in n
+            and "video bus" not in n
+            and "power" not in n
+            and "sleep" not in n
+        )
+        # Many AT keyboards are "AT Translated Set 2 keyboard"
+        if has_kbd_handler and re.search(r"\bkeyboard\b", n):
+            looks_keyboard = True
+        if "hotkey" in n or "wmi" in n or "video bus" in n:
+            looks_keyboard = False
+
+        looks_pointer = (
+            has_mouse_handler
+            or "touchpad" in n
+            or "trackpoint" in n
+            or "mouse" in n
+            or "synaptics" in n
+            or "elan" in n
+            or "trackball" in n
+            or "pointer" in n
+        )
+        # touchscreens: treat as pointer for activity
+        if "touchscreen" in n or "touch screen" in n:
+            looks_pointer = True
+
+        self.is_keyboard = looks_keyboard
+        self.is_pointer = looks_pointer and not looks_keyboard
+        # combo devices rare; if both flags, keep both
+        if looks_keyboard and has_mouse_handler:
+            self.is_pointer = True
+
+    def open(self) -> None:
+        self.fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK)
+
+    def close(self) -> None:
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+
+def parse_proc_devices() -> list[InputDevice]:
+    if not PROC_DEVICES.exists():
+        return []
+    text = PROC_DEVICES.read_text(encoding="utf-8", errors="replace")
+    blocks = re.split(r"\n\n+", text.strip())
+    devices: list[InputDevice] = []
+    for block in blocks:
+        name = ""
+        handlers = ""
+        ev = ""
+        for line in block.splitlines():
+            if line.startswith("N: Name="):
+                name = line.split("=", 1)[1].strip().strip('"')
+            elif line.startswith("H: Handlers="):
+                handlers = line.split("=", 1)[1].strip()
+            elif line.startswith("B: EV="):
+                ev = line.split("=", 1)[1].strip()
+        m = re.search(r"\bevent(\d+)\b", handlers)
+        if not m:
+            continue
+        path = INPUT_ROOT / f"event{m.group(1)}"
+        if not path.exists():
+            continue
+        devices.append(InputDevice(path, name, handlers, ev))
+    return devices
+
+
+def resolve_inputs(
+    keys: bool,
+    mouse: bool,
+    extra: list[str],
+) -> list[InputDevice]:
+    all_devs = parse_proc_devices()
+    chosen: list[InputDevice] = []
+    seen: set[str] = set()
+
+    def add(d: InputDevice) -> None:
+        key = str(d.path)
+        if key not in seen:
+            seen.add(key)
+            chosen.append(d)
+
+    if keys:
+        for d in all_devs:
+            if d.is_keyboard:
+                add(d)
+    if mouse:
+        for d in all_devs:
+            if d.is_pointer:
+                add(d)
+    for item in extra:
+        p = Path(item)
+        if not p.is_absolute():
+            p = INPUT_ROOT / item
+        if not p.exists():
+            raise SystemExit(f"input device not found: {item}")
+        # name lookup
+        match = next((d for d in all_devs if d.path == p), None)
+        if match:
+            add(match)
+        else:
+            add(InputDevice(p, p.name, "", ""))
+
+    if not chosen:
+        raise SystemExit(
+            "No input devices selected. Try --list, or pass --device event3"
+        )
+    return chosen
+
+
+def classify_event(
+    ev_type: int, code: int, value: int, abs_prev: dict
+) -> Optional[tuple[str, float]]:
+    """Return (kind, intensity) or None if uninteresting.
+
+    intensity is ~0 for keys/clicks, and movement magnitude for pointer motion
+    (used to scale pulse speed with how fast the mouse/touchpad moves).
+    abs_prev maps (fd-ish key, code) -> last ABS value for delta tracking.
+    """
+    if ev_type == EV_KEY:
+        # value: 0=up 1=down 2=repeat
+        if value == 0:
+            return None  # ignore key up for activity (effects use down/repeat)
+        if BTN_MOUSE_MIN <= code <= BTN_MOUSE_MAX or code in (
+            BTN_TOUCH,
+            BTN_TOOL_FINGER,
+            0x14B,  # BTN_TOOL_DOUBLETAP
+            0x14C,
+            0x14D,
+            0x14E,
+        ):
+            # clicks: count as mouse activity with modest intensity (not velocity)
+            return ("mouse", 0.0)
+        if KEY_MIN_INTERESTING <= code <= KEY_MAX_INTERESTING:
+            return ("key", 0.0)
+        return None
+    if ev_type == EV_REL:
+        # mouse move / wheel — intensity is |delta|
+        if value != 0:
+            return ("mouse", float(abs(value)))
+        return None
+    if ev_type == EV_ABS:
+        # touchpad motion — intensity from absolute-axis delta when available
+        key = code
+        prev = abs_prev.get(key)
+        abs_prev[key] = value
+        if prev is None:
+            return None  # first sample: no motion yet
+        delta = abs(value - prev)
+        if delta <= 0:
+            return None
+        # touchpad ABS units are large; compress toward REL-like scale
+        intensity = min(float(delta) / 20.0, 80.0)
+        return ("mouse", intensity)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Effects
+# ---------------------------------------------------------------------------
+
+class EffectBase:
+    name = "base"
+
+    def __init__(self, led: Led, args: argparse.Namespace):
+        self.led = led
+        self.args = args
+        self.mx = led.max_brightness
+        self.color = parse_color(args.color)  # RGB 0..255 or None
+        self.activity_until = 0.0
+        self.last_activity = 0.0
+        self.activity_kind = ""
+        self.phase = 0.0
+        self.hue = 0.0
+        self._spark_until = 0.0
+        self._spark_level = 0
+        self._ramp = 0.0
+        self._hb_stage = 0.0
+        self._rng = random.Random()
+        # mouse velocity tracking (units ~ input deltas / second, EWMA)
+        self.mouse_speed = 0.0
+        self.mouse_moving_until = 0.0
+        self._mouse_burst = 0.0  # recent motion magnitude accumulator
+        self._mouse_burst_t = 0.0
+        self._key_flash_until = 0.0  # snappy per-key blip (pulse hybrid)
+
+    def on_activity(self, kind: str, now: float, intensity: float = 0.0) -> None:
+        self.last_activity = now
+        self.activity_kind = kind
+        hold = self.args.activity_window
+        self.activity_until = max(self.activity_until, now + hold)
+        if kind == "mouse":
+            # Track motion energy. Clicks have intensity 0 — still "active" via
+            # activity_until, but do not inflate mouse_speed.
+            if intensity > 0:
+                # accumulate deltas in a short window, convert to speed in tick()
+                if now - self._mouse_burst_t > 0.05:
+                    self._mouse_burst = 0.0
+                    self._mouse_burst_t = now
+                self._mouse_burst += intensity
+                # short "still moving" window so pulse stops quickly when you stop
+                self.mouse_moving_until = now + self.args.mouse_idle_ms / 1000.0
+        if kind == "key":
+            # Original snappy per-key blip timing (used by pulse hybrid + flash family)
+            self._key_flash_until = now + self.args.flash_ms / 1000.0
+        # spark: immediate kick
+        if self.name in ("spark", "flash", "strobe", "random", "ripple"):
+            self._spark_until = now + self.args.flash_ms / 1000.0
+            self._spark_level = self.mx
+        if self.name == "ramp":
+            self._ramp = min(1.0, self._ramp + self.args.ramp_step)
+
+    def update_mouse_speed(self, now: float, dt: float) -> None:
+        """Decay / EWMA mouse speed from recent motion bursts (units ≈ deltas/sec)."""
+        if dt <= 0:
+            return
+        # convert burst accumulated since last speed update into units/sec
+        if self._mouse_burst > 0 and (now - self._mouse_burst_t) <= 0.10:
+            inst = self._mouse_burst / max(dt, 1e-3)
+            # cap pathological touchpad spam so the curve stays usable
+            inst = min(inst, 60000.0)
+            self._mouse_burst = 0.0
+            self._mouse_burst_t = now
+        else:
+            inst = 0.0
+            self._mouse_burst *= max(0.0, 1.0 - dt * 25.0)
+        # Gentle rise so casual moves don't slam to max speed; moderate fall.
+        if inst > self.mouse_speed:
+            alpha = min(1.0, dt * 5.0)
+        else:
+            alpha = min(1.0, dt * 3.5)
+        self.mouse_speed = (1.0 - alpha) * self.mouse_speed + alpha * inst
+        if now >= self.mouse_moving_until and inst <= 0:
+            self.mouse_speed *= max(0.0, 1.0 - dt * 8.0)
+            if self.mouse_speed < self.args.mouse_speed_idle * 0.25:
+                self.mouse_speed = 0.0
+
+    def mouse_moving(self, now: float) -> bool:
+        return now < self.mouse_moving_until or self.mouse_speed > self.args.mouse_speed_idle
+
+    def period_for_mouse_speed(self) -> float:
+        """Map mouse_speed → pulse period (slow move = long, fast = short)."""
+        idle = max(self.args.mouse_speed_idle, 1.0)
+        busy = max(self.args.mouse_speed_busy, idle + 1.0)
+        p_slow = self.args.period_mouse_slow
+        p_fast = self.args.period_mouse_fast
+        s = self.mouse_speed
+        if s <= idle:
+            return p_slow
+        if s >= busy:
+            return p_fast
+        # log map + ease-in (t**1.6) keeps everyday motion on the slow side;
+        # only real flicks approach period-mouse-fast.
+        t = (math.log1p(s) - math.log1p(idle)) / (math.log1p(busy) - math.log1p(idle))
+        t = 0.0 if t < 0 else 1.0 if t > 1 else t
+        t = t ** 1.6
+        return p_slow + (p_fast - p_slow) * t
+
+    def active(self, now: float) -> bool:
+        return now < self.activity_until or now < self._spark_until
+
+    def apply_color(self, level: int, now: float) -> None:
+        """Write level, optionally with RGB color."""
+        if level <= 0:
+            self.led.set_level(0)
+            return
+        if self.led.is_rgb or self.name in ("rainbow", "police", "fire"):
+            r, g, b = self.color_for(now, level)
+            self.led.set_rgb(r, g, b, level=level)
+        elif self.color is not None and self.led.is_rgb:
+            r, g, b = self.color
+            self.led.set_rgb(r, g, b, level=level)
+        else:
+            self.led.set_level(level)
+
+    def color_for(self, now: float, level: int) -> tuple[int, int, int]:
+        if self.color is not None:
+            return self.color
+        return (255, 255, 255)
+
+    def tick(self, now: float, dt: float) -> None:
+        raise NotImplementedError
+
+
+class FlashEffect(EffectBase):
+    """Brief full blip on each event (the original fun one)."""
+    name = "flash"
+
+    def tick(self, now: float, dt: float) -> None:
+        if now < self._spark_until:
+            level = self.mx
+        else:
+            # optional short tail
+            tail = self.args.decay
+            age = now - self.last_activity if self.last_activity else 999
+            if age < tail:
+                level = clampi(self.mx * (1.0 - age / tail), 0, self.mx)
+            else:
+                level = 0
+        self.apply_color(level, now)
+
+
+class PulseEffect(EffectBase):
+    """Hybrid: snappy key flash + speed-scaled mouse breathe.
+
+    Keys: original per-key blip (full bright for --flash-ms, default 80ms) —
+    the responsive "each press" feel. Hold/repeat retriggers the blip.
+
+    Mouse: pulse *only while the pointer is moving*; period scales with
+    mouse speed (faster movement → faster pulse).
+    """
+    name = "pulse"
+    wave = "triangle"
+
+    def _want_pulse(self, now: float) -> tuple[bool, float, str]:
+        """Return (on, period, source) for continuous pulse sources (mouse/idle)."""
+        mouse_live = self.mouse_moving(now)
+        if mouse_live:
+            return True, self.period_for_mouse_speed(), "mouse"
+        if self.args.idle_pulse:
+            return True, self.args.period_idle, "idle"
+        return False, self.args.period_idle, "off"
+
+    def _wave_x(self) -> float:
+        if self.wave == "sine":
+            return 0.5 - 0.5 * math.cos(self.phase * 2 * math.pi)
+        # triangle 0..1..0
+        return self.phase * 2 if self.phase < 0.5 else (1.0 - self.phase) * 2
+
+    def tick(self, now: float, dt: float) -> None:
+        self.update_mouse_speed(now, dt)
+
+        # Keys win: original snappy full-bright blip on each press/repeat.
+        if now < self._key_flash_until:
+            self.apply_color(self.mx, now)
+            self._pulse_period = max(self.args.flash_ms / 1000.0, 0.001)
+            self._pulse_source = "key"
+            return
+
+        on, period, source = self._want_pulse(now)
+        if not on:
+            self.phase = 0.0
+            self.apply_color(0, now)
+            self._pulse_period = period
+            self._pulse_source = source
+            return
+        self.phase = (self.phase + dt / max(period, 1e-3)) % 1.0
+        x = self._wave_x()
+        # soft floor so mouse breathe never fully blacks out mid-stroke
+        floor = 0.08 if source == "mouse" else 0.0
+        level = clampi((floor + (1.0 - floor) * x) * self.mx, 0, self.mx)
+        self.apply_color(level, now)
+        self._pulse_period = period
+        self._pulse_source = source
+
+
+class BreatheEffect(PulseEffect):
+    """Sine breathe (smoother than triangle pulse). Same mouse-speed logic."""
+    name = "breathe"
+    wave = "sine"
+
+
+class StrobeEffect(EffectBase):
+    """Hard on/off flicker while active."""
+    name = "strobe"
+
+    def tick(self, now: float, dt: float) -> None:
+        if not self.active(now):
+            self.apply_color(0, now)
+            return
+        period = max(self.args.strobe_hz, 0.5)
+        on = (int(now * period * 2) % 2) == 0
+        self.apply_color(self.mx if on else 0, now)
+
+
+class SparkEffect(EffectBase):
+    """Single short spark decaying fast — good for mouse motion."""
+    name = "spark"
+
+    def tick(self, now: float, dt: float) -> None:
+        if now >= self._spark_until:
+            # exponential-ish residual
+            age = now - self.last_activity if self.last_activity else 999
+            if age < self.args.decay:
+                level = clampi(self.mx * (1.0 - age / self.args.decay) ** 2, 0, self.mx)
+            else:
+                level = 0
+        else:
+            level = self.mx
+        self.apply_color(level, now)
+
+
+class RampEffect(EffectBase):
+    """Brightness climbs with activity, drains when idle."""
+    name = "ramp"
+
+    def tick(self, now: float, dt: float) -> None:
+        if self.active(now):
+            self._ramp = min(1.0, self._ramp + self.args.ramp_step * dt * 10)
+        else:
+            self._ramp = max(0.0, self._ramp - dt / max(self.args.decay, 0.05))
+        level = clampi(self._ramp * self.mx, 0, self.mx)
+        self.apply_color(level, now)
+
+
+class HoldEffect(EffectBase):
+    """Stay lit while keys held / activity window open, then fade."""
+    name = "hold"
+
+    def tick(self, now: float, dt: float) -> None:
+        if self.active(now):
+            self.apply_color(self.mx, now)
+            return
+        age = now - self.last_activity if self.last_activity else 999
+        if age < self.args.decay:
+            level = clampi(self.mx * (1.0 - age / self.args.decay), 0, self.mx)
+            self.apply_color(level, now)
+        else:
+            self.apply_color(0, now)
+
+
+class HeartbeatEffect(EffectBase):
+    """Double-thump heartbeat while active."""
+    name = "heartbeat"
+
+    def tick(self, now: float, dt: float) -> None:
+        if not self.active(now) and not self.args.idle_pulse:
+            self.apply_color(0, now)
+            return
+        # 1.0s cycle: thump, thump, rest
+        period = 0.85 if self.active(now) else 1.4
+        self.phase = (self.phase + dt / period) % 1.0
+        p = self.phase
+        if p < 0.12:
+            x = p / 0.12
+            level = math.sin(x * math.pi)  # first beat
+        elif 0.18 < p < 0.32:
+            x = (p - 0.18) / 0.14
+            level = 0.7 * math.sin(x * math.pi)  # second beat
+        else:
+            level = 0.0
+        self.apply_color(clampi(level * self.mx, 0, self.mx), now)
+
+
+class RainbowEffect(EffectBase):
+    """HSV rainbow; spins faster when active. Best on RGB LEDs."""
+    name = "rainbow"
+
+    def color_for(self, now: float, level: int) -> tuple[int, int, int]:
+        r, g, b = colorsys.hsv_to_rgb(self.hue % 1.0, 1.0, 1.0)
+        return int(r * 255), int(g * 255), int(b * 255)
+
+    def tick(self, now: float, dt: float) -> None:
+        if not self.active(now) and not self.args.idle_pulse:
+            self.apply_color(0, now)
+            return
+        speed = self.args.rainbow_speed * (3.0 if self.active(now) else 1.0)
+        self.hue = (self.hue + dt * speed) % 1.0
+        # soft pulse brightness
+        self.phase = (self.phase + dt / (0.4 if self.active(now) else 1.2)) % 1.0
+        x = 0.55 + 0.45 * math.sin(self.phase * 2 * math.pi)
+        level = clampi(x * self.mx, 1 if self.args.idle_pulse else 0, self.mx)
+        if not self.active(now) and not self.args.idle_pulse:
+            level = 0
+        self.apply_color(level, now)
+
+
+class PoliceEffect(EffectBase):
+    """Red/blue alternate (RGB) or hard blink (mono)."""
+    name = "police"
+
+    def color_for(self, now: float, level: int) -> tuple[int, int, int]:
+        if int(now * 8) % 2 == 0:
+            return (255, 0, 0)
+        return (0, 0, 255)
+
+    def tick(self, now: float, dt: float) -> None:
+        if not self.active(now):
+            self.apply_color(0, now)
+            return
+        on = (int(now * 8) % 2) == 0
+        self.apply_color(self.mx if on else int(self.mx * 0.15), now)
+
+
+class FireEffect(EffectBase):
+    """Flickering warm fire — RGB orange/red noise; mono = jitter brightness."""
+    name = "fire"
+
+    def color_for(self, now: float, level: int) -> tuple[int, int, int]:
+        # warm palette
+        t = self._rng.random()
+        r = 255
+        g = int(40 + 120 * t)
+        b = int(10 * t)
+        return r, g, b
+
+    def tick(self, now: float, dt: float) -> None:
+        if not self.active(now) and not self.args.idle_pulse:
+            self.apply_color(0, now)
+            return
+        base = 0.55 if self.active(now) else 0.25
+        jitter = self._rng.uniform(-0.25, 0.35)
+        level = clampi((base + jitter) * self.mx, 0, self.mx)
+        self.apply_color(level, now)
+
+
+class RippleEffect(EffectBase):
+    """Decaying sine ripple after each event."""
+    name = "ripple"
+
+    def __init__(self, led: Led, args: argparse.Namespace):
+        super().__init__(led, args)
+        self._ripples: list[float] = []  # start times
+
+    def on_activity(self, kind: str, now: float, intensity: float = 0.0) -> None:
+        super().on_activity(kind, now, intensity)
+        self._ripples.append(now)
+        # cap list
+        self._ripples = [t for t in self._ripples if now - t < 1.5][-12:]
+
+    def tick(self, now: float, dt: float) -> None:
+        total = 0.0
+        live: list[float] = []
+        for t0 in self._ripples:
+            age = now - t0
+            if age > 1.2:
+                continue
+            live.append(t0)
+            # damped sine
+            total += math.exp(-age * 3.5) * abs(math.sin(age * math.pi * 4))
+        self._ripples = live
+        level = clampi(min(total, 1.0) * self.mx, 0, self.mx)
+        self.apply_color(level, now)
+
+
+class RandomEffect(EffectBase):
+    """Random brightness (and color on RGB) sparks."""
+    name = "random"
+
+    def tick(self, now: float, dt: float) -> None:
+        if now < self._spark_until:
+            if self.led.is_rgb:
+                self.led.set_hsv(self._rng.random(), 1.0, 1.0, level=self.mx)
+            else:
+                self.led.set_level(self._rng.randint(1, self.mx))
+            return
+        age = now - self.last_activity if self.last_activity else 999
+        if age < self.args.decay:
+            level = clampi(self.mx * (1.0 - age / self.args.decay), 0, self.mx)
+            self.apply_color(level, now)
+        else:
+            self.apply_color(0, now)
+
+
+EFFECT_MAP: dict[str, Callable[[Led, argparse.Namespace], EffectBase]] = {
+    "flash": FlashEffect,
+    "pulse": PulseEffect,
+    "breathe": BreatheEffect,
+    "strobe": StrobeEffect,
+    "spark": SparkEffect,
+    "ramp": RampEffect,
+    "hold": HoldEffect,
+    "heartbeat": HeartbeatEffect,
+    "rainbow": RainbowEffect,
+    "police": PoliceEffect,
+    "fire": FireEffect,
+    "ripple": RippleEffect,
+    "random": RandomEffect,
+}
+
+
+def parse_color(s: Optional[str]) -> Optional[tuple[int, int, int]]:
+    if not s:
+        return None
+    s = s.strip().lower()
+    named = {
+        "white": (255, 255, 255),
+        "red": (255, 0, 0),
+        "green": (0, 255, 0),
+        "blue": (0, 0, 255),
+        "cyan": (0, 255, 255),
+        "magenta": (255, 0, 255),
+        "yellow": (255, 220, 0),
+        "orange": (255, 120, 0),
+        "pink": (255, 80, 160),
+        "purple": (160, 0, 255),
+        "lime": (140, 255, 0),
+        "ice": (180, 220, 255),
+    }
+    if s in named:
+        return named[s]
+    if s.startswith("#") and len(s) == 7:
+        return int(s[1:3], 16), int(s[3:5], 16), int(s[5:7], 16)
+    if "," in s:
+        parts = [int(p.strip()) for p in s.split(",")]
+        if len(parts) != 3:
+            raise SystemExit("--color needs R,G,B or a name or #RRGGBB")
+        return clampi(parts[0], 0, 255), clampi(parts[1], 0, 255), clampi(parts[2], 0, 255)
+    raise SystemExit(f"bad --color: {s}")
+
+
+# ---------------------------------------------------------------------------
+# Listing / CLI
+# ---------------------------------------------------------------------------
+
+def cmd_list() -> int:
+    print("=== LEDs (/sys/class/leds) ===")
+    leds = discover_leds()
+    if not leds:
+        print("  (none)")
+    else:
+        for led in leds:
+            mark = "  *" if led.score() > 0 else "   "
+            try:
+                cur = read_int(led.brightness_path)
+            except OSError:
+                cur = -1
+            trig = led.current_trigger() or "-"
+            rgb = "RGB" if led.is_rgb else "mono"
+            extra = ""
+            if led.is_rgb:
+                extra = f"  colors=[{','.join(led.color_names)}]"
+            print(
+                f"{mark} {led.name:40s}  {cur}/{led.max_brightness}  "
+                f"{rgb:4s}  score={led.score():4d}  trigger={trig}{extra}"
+            )
+        print("  (* = preferred auto-detect match)")
+
+    print("\n=== Input devices (/proc/bus/input/devices) ===")
+    devs = parse_proc_devices()
+    if not devs:
+        print("  (none)")
+    else:
+        for d in devs:
+            tags = []
+            if d.is_keyboard:
+                tags.append("KEY")
+            if d.is_pointer:
+                tags.append("MOUSE")
+            tag = ",".join(tags) if tags else "-"
+            print(f"  {d.path.name:10s}  [{tag:9s}]  {d.name}")
+
+    print("\n=== Effects ===")
+    print("  " + ", ".join(EFFECTS))
+    print(
+        "\nRGB tip: rainbow / police / fire shine on multicolor LEDs "
+        "(multi_intensity). Mono LEDs still get brightness patterns."
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Flash/pulse keyboard backlight from key + mouse input.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+effects:
+  pulse      key blip (flash-ms) + mouse speed-scaled breathe  [DEFAULT]
+  flash      brief blip each event (classic)
+  breathe    smooth sine breathe
+  spark      tiny decaying spark (great with mouse)
+  strobe     hard flicker while active
+  ramp       climbs with activity, drains idle
+  hold       solid while active, then fade
+  heartbeat  double-thump
+  rainbow    HSV cycle (best on RGB)
+  police     red/blue blink (RGB) / blink (mono)
+  fire       warm flicker
+  ripple     stacked decaying waves
+  random     chaos sparks
+
+examples:
+  sudo %(prog)s --list
+  sudo %(prog)s                          # default hybrid pulse
+  sudo %(prog)s -e flash
+  sudo %(prog)s -e rainbow --idle-pulse
+  sudo %(prog)s -e spark --mouse-only
+  sudo %(prog)s -e flash --keys-only --flash-ms 120
+  sudo %(prog)s -e hold --color ice --led 'rgb:kbd_backlight'
+  sudo %(prog)s -e fire --device event3 --device event5
+""",
+    )
+    p.add_argument("-e", "--effect", default="pulse", choices=EFFECTS,
+                   help="visual effect (default: pulse — key blip + mouse speed pulse)")
+    p.add_argument("--list", action="store_true", help="list LEDs, inputs, effects")
+    p.add_argument("--led", default=None, metavar="NAME",
+                   help="LED name under /sys/class/leds")
+    p.add_argument("--led-path", default=None, metavar="PATH",
+                   help="full LED sysfs path")
+    p.add_argument("--keys-only", action="store_true", help="only keyboard events")
+    p.add_argument("--mouse-only", action="store_true", help="only mouse/touchpad")
+    p.add_argument("--device", action="append", default=[], metavar="EVENT",
+                   help="extra /dev/input/eventN (repeatable)")
+    p.add_argument("--color", default=None,
+                   help="RGB: name | R,G,B | #RRGGBB (RGB LEDs)")
+    p.add_argument("--flash-ms", type=float, default=80.0,
+                   help="key blip on-time in ms for flash/pulse/spark (default: 80)")
+    p.add_argument("--decay", type=float, default=0.18,
+                   help="fade-out seconds after activity (default: 0.18)")
+    p.add_argument("--activity-window", type=float, default=0.35,
+                   help="seconds to keep keys 'active' after last key (default: 0.35)")
+    p.add_argument("--period-busy", type=float, default=0.55,
+                   help="pulse/breathe period for keyboard (breathe effect; pulse uses flash-ms for keys)")
+    p.add_argument("--period-idle", type=float, default=2.2,
+                   help="pulse/breathe period when idle with --idle-pulse")
+    p.add_argument("--period-mouse-slow", type=float, default=2.6,
+                   help="pulse period for slow mouse motion (default: 2.6s)")
+    p.add_argument("--period-mouse-fast", type=float, default=0.55,
+                   help="pulse period for fast mouse motion (default: 0.55s)")
+    p.add_argument("--mouse-speed-idle", type=float, default=1800.0,
+                   help="mouse speed units treated as slow/near-stop (default: 1800)")
+    p.add_argument("--mouse-speed-busy", type=float, default=120000.0,
+                   help="mouse speed units treated as max-fast (default: 120000)")
+    p.add_argument("--mouse-idle-ms", type=float, default=90.0,
+                   help="ms after last motion before mouse counts as stopped (default: 90)")
+    p.add_argument("--idle-pulse", action="store_true",
+                   help="keep a slow pulse/rainbow even with no input")
+    p.add_argument("--strobe-hz", type=float, default=10.0,
+                   help="strobe frequency (default: 10)")
+    p.add_argument("--rainbow-speed", type=float, default=0.15,
+                   help="rainbow hue cycles per second (default: 0.15)")
+    p.add_argument("--ramp-step", type=float, default=0.08,
+                   help="ramp effect climb amount (default: 0.08)")
+    p.add_argument("--mouse-throttle", type=float, default=0.008,
+                   help="min seconds between mouse event samples (default: 0.008)")
+    p.add_argument("--restore-brightness", type=int, default=0,
+                   help="brightness left on exit (default: 0)")
+    p.add_argument("--pid-file", type=Path, default=PID_FILE_DEFAULT)
+    p.add_argument("--tick-hz", type=float, default=60.0,
+                   help="effect update rate (default: 60)")
+    p.add_argument("-n", "--dry-run", action="store_true",
+                   help="resolve devices and print plan only")
+    return p
+
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+
+    if args.list:
+        return cmd_list()
+
+    if args.keys_only and args.mouse_only:
+        print("Pick at most one of --keys-only / --mouse-only", file=sys.stderr)
+        return 2
+
+    use_keys = not args.mouse_only
+    use_mouse = not args.keys_only
+
+    if os.geteuid() != 0 and not args.dry_run:
+        print(
+            "Need root to read /dev/input and write LED brightness.\n"
+            "  sudo kbd-input-fx --list\n"
+            "  sudo kbd-input-fx -e pulse",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        led = resolve_led(args.led, args.led_path)
+        inputs = resolve_inputs(use_keys, use_mouse, args.device)
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001
+        print(f"setup failed: {e}", file=sys.stderr)
+        return 1
+
+    effect_cls = EFFECT_MAP[args.effect]
+    # validate color early
+    try:
+        parse_color(args.color)
+    except SystemExit as e:
+        print(e, file=sys.stderr)
+        return 2
+
+    if args.dry_run:
+        print(f"LED:     {led.path}  max={led.max_brightness}  "
+              f"{'RGB ' + str(led.color_names) if led.is_rgb else 'mono'}")
+        print(f"effect:  {args.effect}")
+        print(f"color:   {args.color or '(default / effect-driven)'}")
+        print("inputs:")
+        for d in inputs:
+            tags = []
+            if d.is_keyboard:
+                tags.append("key")
+            if d.is_pointer:
+                tags.append("mouse")
+            print(f"  {d.path}  {d.name}  ({','.join(tags) or 'raw'})")
+        return 0
+
+    # open inputs
+    opened: list[InputDevice] = []
+    for d in inputs:
+        try:
+            d.open()
+            opened.append(d)
+        except OSError as e:
+            print(f"warning: cannot open {d.path} ({d.name}): {e}", file=sys.stderr)
+    if not opened:
+        print("No input devices could be opened.", file=sys.stderr)
+        return 1
+
+    led.grab()
+    effect = effect_cls(led, args)
+
+    try:
+        args.pid_file.write_text(f"{os.getpid()}\n")
+    except OSError as e:
+        print(f"warning: pid file: {e}", file=sys.stderr)
+
+    stopping = False
+
+    def stop_handler(signum, frame):  # noqa: ARG001
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGINT, stop_handler)
+    signal.signal(signal.SIGTERM, stop_handler)
+
+    fd_map = {d.fd: d for d in opened if d.fd is not None}
+    poller = select.poll()
+    for fd in fd_map:
+        poller.register(fd, select.POLLIN | select.POLLERR | select.POLLHUP)
+
+    tick_dt = 1.0 / max(args.tick_hz, 1.0)
+    last_tick = time.monotonic()
+    last_mouse_fire = 0.0
+    events_total = 0
+    abs_prev_by_fd: dict[int, dict] = {}
+
+    srcs = ", ".join(f"{d.path.name}={d.name}" for d in opened)
+    rgb = f" RGB={led.color_names}" if led.is_rgb else ""
+    print(
+        f"kbd-input-fx  effect={args.effect}  led={led.name} "
+        f"(0..{led.max_brightness}{rgb})\n"
+        f"  listening: {srcs}\n"
+        f"  stop: sudo kill $(cat {args.pid_file})  |  Ctrl+C",
+        flush=True,
+    )
+
+    try:
+        while not stopping:
+            timeout_ms = max(int(tick_dt * 1000), 1)
+            try:
+                ready = poller.poll(timeout_ms)
+            except InterruptedError:
+                continue
+
+            now = time.monotonic()
+            for fd, pret in ready:
+                if pret & (select.POLLERR | select.POLLHUP):
+                    continue
+                dev = fd_map.get(fd)
+                if not dev:
+                    continue
+                # drain events
+                try:
+                    while True:
+                        data = os.read(fd, EVENT_SIZE * 32)
+                        if not data:
+                            break
+                        for off in range(0, len(data) // EVENT_SIZE * EVENT_SIZE, EVENT_SIZE):
+                            chunk = data[off: off + EVENT_SIZE]
+                            if len(chunk) < EVENT_SIZE:
+                                break
+                            _sec, _usec, etype, code, value = struct.unpack(EVENT_FMT, chunk)
+                            abs_prev = abs_prev_by_fd.setdefault(fd, {})
+                            classified = classify_event(etype, code, value, abs_prev)
+                            if classified is None:
+                                continue
+                            kind, intensity = classified
+                            # honor keys-only / mouse-only even on multi devices
+                            if kind == "key" and not use_keys:
+                                continue
+                            if kind == "mouse" and not use_mouse:
+                                continue
+                            # throttle high-frequency mouse ABS/REL spam, but still
+                            # fold intensity into the latest sample so speed is accurate
+                            if kind == "mouse":
+                                if now - last_mouse_fire < args.mouse_throttle:
+                                    # accumulate suppressed motion so speed doesn't under-read
+                                    if intensity > 0:
+                                        effect._mouse_burst += intensity
+                                        effect.mouse_moving_until = max(
+                                            effect.mouse_moving_until,
+                                            now + args.mouse_idle_ms / 1000.0,
+                                        )
+                                    continue
+                                last_mouse_fire = now
+                            effect.on_activity(kind, now, intensity)
+                            events_total += 1
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    pass
+
+            now = time.monotonic()
+            dt = now - last_tick
+            if dt >= tick_dt * 0.8:
+                effect.tick(now, dt)
+                last_tick = now
+                mspd = getattr(effect, "mouse_speed", 0.0)
+                pper = getattr(effect, "_pulse_period", 0.0)
+                psrc = getattr(effect, "_pulse_source", "-")
+                write_status(
+                    f"effect={args.effect} led={led.name} active="
+                    f"{int(effect.active(now))} events={events_total} "
+                    f"kind={effect.activity_kind or '-'} "
+                    f"mouse_speed={mspd:.0f} pulse={pper:.3f}s/{psrc} "
+                    f"level={led._cur_level}/{led.max_brightness}"
+                )
+    finally:
+        for d in opened:
+            d.close()
+        led.restore(args.restore_brightness)
+        try:
+            if args.pid_file.exists():
+                args.pid_file.unlink()
+        except OSError:
+            pass
+        write_status("stopped")
+        print("stopped.", flush=True)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
